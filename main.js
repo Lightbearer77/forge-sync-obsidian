@@ -41,12 +41,34 @@ const SETTINGS_VERSION = 2;
 
 const DEFAULT_SETTINGS = {
   syncUrl: 'https://raw.githubusercontent.com/Lightbearer77/Forge/main/forge-sync.json',
+  token: '',
   excludeFolders: 'Archive, Templates, .trash',
   dryRun: true,
   syncMetadata: true,
   syncNames: true,
   metadataFiles: 'Tasks/Master Priority List, Tasks/Master Milestones',
   settingsVersion: SETTINGS_VERSION,
+};
+
+const RAW_URL = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/([^?#]+)/;
+
+// Where to read from and what to send. With a token, a GitHub raw URL is read
+// through the Contents API (works on a private repo). The token is only ever
+// sent to api.github.com.
+const syncRequest = (syncUrl, token) => {
+  const url = String(syncUrl || '').trim();
+  const auth = String(token || '').trim();
+  const bust = (u) => `${u}${u.includes('?') ? '&' : '?'}t=${Date.now()}`;
+  const raw = RAW_URL.exec(url);
+  const api = raw
+    ? `https://api.github.com/repos/${raw[1]}/${raw[2]}/contents/${raw[4]}?ref=${raw[3]}`
+    : url.startsWith('https://api.github.com/') ? url : '';
+  if (!auth || !api) return { url: bust(url), headers: {}, signedIn: false };
+  return {
+    url: bust(api),
+    headers: { Authorization: `token ${auth}`, Accept: 'application/vnd.github.raw+json' },
+    signedIn: true,
+  };
 };
 
 const TASK_LINE = /^(\s*(?:[-*+])\s+\[)([ xX\-])(\]\s*)(.*)$/;
@@ -251,10 +273,17 @@ class ForgeSyncPlugin extends Plugin {
     const url = this.settings.syncUrl.trim();
     if (!url) throw new Error('No sync URL set. Open Forge Sync settings.');
 
-    const busted = `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
-    const res = await requestUrl({ url: busted, method: 'GET', throw: false });
+    const req = syncRequest(url, this.settings.token);
+    const res = await requestUrl({ url: req.url, method: 'GET', headers: req.headers, throw: false });
 
-    if (res.status === 404) throw new Error('forge-sync.json not found at that URL.');
+    if (req.signedIn && (res.status === 401 || res.status === 403)) {
+      throw new Error(`GitHub refused the token (HTTP ${res.status}). Check it in Forge Sync settings.`);
+    }
+    if (res.status === 404) {
+      throw new Error(req.signedIn
+        ? 'forge-sync.json not found. The token may not have access to the Forge repo.'
+        : 'forge-sync.json not found. If the repo is private, add a token in Forge Sync settings.');
+    }
     if (res.status !== 200) throw new Error(`Fetch failed: HTTP ${res.status}`);
 
     let json;
@@ -525,7 +554,7 @@ class ForgeSyncPlugin extends Plugin {
 
 module.exports = ForgeSyncPlugin;
 // Exposed for the test suite; Obsidian ignores extra properties.
-module.exports._internals = {
+module.exports._internals = { syncRequest,
   TASK_LINE,
   splitName,
   applyManaged,
@@ -732,6 +761,19 @@ class ForgeSyncSettingTab extends PluginSettingTab {
       'metadataFiles'
     );
     text('Sync file URL', 'Raw URL of forge-sync.json.', 'syncUrl');
+    new Setting(containerEl)
+      .setName('GitHub token (read-only)')
+      .setDesc('Fine-grained, Forge repo only, Contents: read-only. Needed once the repo is private. ' +
+        'The vault Forge lists read it from here too. Stored in plain text on this device.')
+      .addText((t) => {
+        t.inputEl.type = 'password';
+        t.setPlaceholder('github_pat_…')
+          .setValue(this.plugin.settings.token)
+          .onChange(async (v) => {
+            this.plugin.settings.token = v.trim();
+            await this.plugin.saveSettings();
+          });
+      });
     text(
       'Skip folders',
       'Comma-separated folder names to leave untouched, so archived copies never get rewritten.',

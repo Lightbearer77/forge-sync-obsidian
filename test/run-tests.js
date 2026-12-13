@@ -17,7 +17,7 @@ Module._load = function (req, ...rest) {
 };
 
 const P = require('../main.js');
-const { rewriteLine, splitName, formatTaskLine, formatMilestoneLine, greekMonthOf, greekMonthTagOf, isoWeekTagOf, TASK_LINE } = P._internals;
+const { syncRequest, rewriteLine, splitName, formatTaskLine, formatMilestoneLine, greekMonthOf, greekMonthTagOf, isoWeekTagOf, TASK_LINE } = P._internals;
 
 let passed = 0;
 const t = (name, fn) => {
@@ -29,6 +29,23 @@ const task = (o) => ({ name: 'X', dueDate: '', month: '', week: '', priority: 'M
 const ms = (o) => ({ name: 'M', dueDate: '', msTag: '', msWeek: '', goal: 'G1', ...o });
 
 /* ── task lines ── */
+const RAW = 'https://raw.githubusercontent.com/Lightbearer77/Forge/main/forge-sync.json';
+t('no token reads the raw URL, unsigned', () => {
+  const r = syncRequest(RAW, '  ');
+  assert.ok(r.url.startsWith(RAW + '?t=')); assert.deepStrictEqual(r.headers, {}); same(r.signedIn, false);
+});
+t('token reads the Contents API', () => {
+  const r = syncRequest(RAW, ' abc ');
+  assert.ok(r.url.startsWith('https://api.github.com/repos/Lightbearer77/Forge/contents/forge-sync.json?ref=main&t='));
+  same(r.headers.Authorization, 'token abc'); same(r.headers.Accept, 'application/vnd.github.raw+json');
+});
+t('token is never sent to another host', () => {
+  for (const u of ['https://example.com/forge-sync.json', 'https://api.github.com.evil.example/x']) {
+    const r = syncRequest(u, 'abc');
+    assert.deepStrictEqual(r.headers, {}); assert.ok(r.url.startsWith(u));
+  }
+});
+
 t('retag due/month/week', () => {
   const line = '- [ ] Review protective order — send to friend [due:: 2026-08-08] #Q3 #M08 #W32 #High #G2 🆔 c01';
   const r = rewriteLine(line, task({ name: 'Review protective order — send to friend', dueDate: '2026-11-20', month: 'M12', week: 'W47', priority: 'High', goal: 'G2' }), 'task');

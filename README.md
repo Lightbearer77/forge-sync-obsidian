@@ -15,7 +15,10 @@ Obsidian plugin: pulls task state from `forge-sync.json` (The Forge) and applies
 Preview mode is on by default — nothing is written until you turn it off in settings. A line that changed between scan and write is skipped, never overwritten.
 
 ## Settings
-Preview mode · Sync metadata · Sync task names · Metadata files · Sync file URL · Skip folders
+Preview mode · Sync metadata · Sync task names · Metadata files · Sync file URL · GitHub token · Skip folders
+
+## Private repo (v0.3)
+Paste a fine-grained GitHub token (Forge repo only, Contents: **read-only**) into *GitHub token*. The plugin then reads through the GitHub API. It is stored in plain text in this plugin's `data.json`, so keep the `.obsidian` config folder out of cloud sync and git.
 
 ## Tests
 `node test/run-tests.js` (no dependencies).
