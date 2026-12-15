@@ -17,7 +17,7 @@ Module._load = function (req, ...rest) {
 };
 
 const P = require('../main.js');
-const { syncRequest, rewriteLine, splitName, formatTaskLine, formatMilestoneLine, greekMonthOf, greekMonthTagOf, isoWeekTagOf, TASK_LINE } = P._internals;
+const { insertLines, locateInsertion, syncRequest, rewriteLine, splitName, formatTaskLine, formatMilestoneLine, greekMonthOf, greekMonthTagOf, isoWeekTagOf, TASK_LINE } = P._internals;
 
 let passed = 0;
 const t = (name, fn) => {
@@ -300,6 +300,157 @@ t('upgrade from an older saved config forces Preview back on, once', async () =>
   same(old.settings.dryRun, true); same(old.settings.syncUrl, 'u'); same(old.settings.settingsVersion, 2); same(saves.length, 1);
   const cur = mk({ dryRun: false, settingsVersion: 2 }); await cur.onload();
   same(cur.settings.dryRun, false); same(saves.length, 1);
+});
+
+
+/* ── insert missing lines (v0.4) ── */
+const DOC = [
+  '# Master Priority List',
+  '',
+  '## Mu — Nov 5 – Dec 2, 2026 (#M12)',
+  '',
+  '### G1 — Ultimate Autonomous Man',
+  '- [ ] Old 🆔 o1',
+  '',
+  '## Nu — Dec 3 – Dec 30, 2026 (#M13)',
+  '',
+  '### G1 — Ultimate Autonomous Man',
+  '- [ ] A [due:: 2027-02-26] #Q1 #M03 #W08 #Mid #G1 🆔 a',
+  '- [x] B [due:: 2026-12-11] #Q4 #M13 #W50 #High #G1 🆔 b ✅ 2026-12-05',
+  '',
+  '### G2 — Longhouse Tribe Legacy Fortress',
+  '- [ ] C [due:: 2026-12-16] #Q4 #M13 #W51 #Mid #G2 🆔 c',
+  '',
+  '### G3 — Unbreakable Physical & Mental Foundation',
+  '',
+  '### G4 — High-Impact Legacy Work',
+  '- [ ] D 🆔 d',
+  '',
+  '',
+  '## Alpha – Beta 2027 (#M01 – #M02)',
+  '*Dated past Nu.*',
+  '',
+  '- [ ] E [due:: 2027-01-15] #Q1 #M01 #W02 #Mid #G2 🆔 e',
+  '',
+  '### Epsilon (#M05)',
+  '- [ ] F 🆔 f',
+].join('\n');
+const nu = (o) => task({ name: 'New', dueDate: '2026-12-26', month: 'M13', week: 'W52', priority: 'Mid', goal: 'G1', ...o });
+
+t('insert: goes at the end of the goal block under the right month, blank line before next heading kept', () => {
+  const r = insertLines(DOC, [nu({ id: 'f26_284', name: 'Put the result into the Read' })]);
+  same(r.inserted.length, 1); same(r.skipped.length, 0);
+  const L = r.data.split('\n');
+  const at = L.indexOf('- [ ] Put the result into the Read [due:: 2026-12-26] #Q4 #M13 #W52 #Mid #G1 🆔 f26_284');
+  assert.ok(at > 0);
+  same(L[at - 1], '- [x] B [due:: 2026-12-11] #Q4 #M13 #W50 #High #G1 🆔 b ✅ 2026-12-05');
+  same(L[at + 1], ''); same(L[at + 2], '### G2 — Longhouse Tribe Legacy Fortress');
+  same(r.inserted[0].where, 'Nu — Dec 3 – Dec 30, 2026 › G1');
+  same(r.inserted[0].line, formatTaskLine(nu({ id: 'f26_284', name: 'Put the result into the Read' })));
+});
+
+t('insert: right goal; empty goal block gets the line right after its heading; last block before an H2', () => {
+  const g2 = insertLines(DOC, [nu({ id: 'n2', goal: 'G2' })]).data.split('\n');
+  const i2 = g2.findIndex((l) => l.includes('🆔 n2'));
+  same(g2[i2 - 1].includes('🆔 c'), true); same(g2[i2 + 1], '');
+  const g3 = insertLines(DOC, [nu({ id: 'n3', goal: 'G3' })]).data.split('\n');
+  const i3 = g3.findIndex((l) => l.includes('🆔 n3'));
+  same(g3[i3 - 1], '### G3 — Unbreakable Physical & Mental Foundation'); same(g3[i3 + 1], '');
+  const g4 = insertLines(DOC, [nu({ id: 'n4', goal: 'G4' })]).data.split('\n');
+  const i4 = g4.findIndex((l) => l.includes('🆔 n4'));
+  same(g4[i4 - 1], '- [ ] D 🆔 d'); same(g4[i4 + 1], ''); same(g4[i4 + 3], '## Alpha – Beta 2027 (#M01 – #M02)');
+});
+
+t('insert: other months resolve to their own heading', () => {
+  const r = insertLines(DOC, [nu({ id: 'm12', month: 'M12', dueDate: '2026-11-20' })]);
+  const L = r.data.split('\n');
+  const i = L.findIndex((l) => l.includes('🆔 m12'));
+  same(L[i - 1], '- [ ] Old 🆔 o1'); same(r.inserted[0].where, 'Mu — Nov 5 – Dec 2, 2026 › G1');
+});
+
+t('insert: never guesses — undated, no month heading, combined 2027 heading, no goal heading, level-3 month tag', () => {
+  const cases = [
+    [nu({ id: 'u1', dueDate: '', month: '' }), /no due date/],
+    [nu({ id: 'u2', month: 'M07', dueDate: '2026-07-01' }), /no month heading for #M07/],
+    [nu({ id: 'u3', month: 'M01', dueDate: '2027-01-20', goal: 'G2' }), /no month heading for #M01/],
+    [nu({ id: 'u4', month: 'M05', dueDate: '2026-05-20' }), /no month heading for #M05/],
+    [nu({ id: 'u5', goal: '' }), /no goal/],
+  ];
+  for (const [rec, re] of cases) {
+    const r = insertLines(DOC, [rec]);
+    same(r.inserted.length, 0); assert.ok(re.test(r.skipped[0].reason), r.skipped[0].reason); same(r.data, DOC);
+  }
+  const noGoal = DOC.replace('### G4 — High-Impact Legacy Work\n- [ ] D 🆔 d\n', '');
+  const r = insertLines(noGoal, [nu({ id: 'u6', goal: 'G4' })]);
+  same(r.inserted.length, 0); assert.ok(/no G4 heading under #M13/.test(r.skipped[0].reason));
+});
+
+t('insert: two headings for one month is ambiguous, not a guess', () => {
+  const twice = DOC + '\n\n## Nu again (#M13)\n### G1 — x\n';
+  const r = insertLines(twice, [nu({ id: 'dup' })]);
+  same(r.inserted.length, 0); assert.ok(/more than one month heading/.test(r.skipped[0].reason));
+});
+
+t('insert: idempotent — an id already in the file is never added again, even inside a note', () => {
+  const rec = nu({ id: 'again' });
+  const once = insertLines(DOC, [rec]);
+  const twice = insertLines(once.data, [rec]);
+  same(twice.inserted.length, 0); same(twice.data, once.data); assert.ok(/already appears/.test(twice.skipped[0].reason));
+  const inNote = DOC.replace('- [ ] D 🆔 d', '- [ ] D *(BLOCKED by 🆔 ghost)* 🆔 d');
+  same(insertLines(inNote, [nu({ id: 'ghost' })]).inserted.length, 0);
+  // an id that merely starts the same is a different id
+  same(insertLines(DOC.replace('🆔 d', '🆔 d_long'), [nu({ id: 'd' })]).inserted.length, 1);
+});
+
+t('insert: several lines for one block keep their order; the rest of the file is byte-identical', () => {
+  const r = insertLines(DOC, [nu({ id: 'x1', dueDate: '2026-12-20' }), nu({ id: 'x2', dueDate: '2026-12-22' }), nu({ id: 'x3', goal: 'G2', dueDate: '2026-12-21' })]);
+  same(r.inserted.length, 3);
+  const L = r.data.split('\n');
+  assert.ok(L.findIndex((l) => l.includes('🆔 x1')) + 1 === L.findIndex((l) => l.includes('🆔 x2')));
+  const stripped = L.filter((l) => !/🆔 x[123]/.test(l)).join('\n');
+  same(stripped, DOC);
+});
+
+t('insert: CRLF-free round trip and a file with no trailing newline', () => {
+  const r = insertLines(DOC, [nu({ id: 'z' })]);
+  assert.ok(!r.data.includes('\r')); same(r.data.endsWith('🆔 f'), true);
+});
+
+t('insert planner: off → nothing moves; on → splits placeable from paste-list; non-metadata file refused', async () => {
+  const file = { path: MPL, extension: 'md' };
+  const mkp = (over) => {
+    const p = mkPlugin(over);
+    p.app = { vault: { getAbstractFileByPath: (path) => (path === MPL ? file : null), cachedRead: async () => DOC, process: async () => {} } };
+    return p;
+  };
+  const missing = () => ({ missing: { tasks: [nu({ id: 'ok' }), nu({ id: 'no', dueDate: '' })], milestones: [] } });
+  const off = mkp({ insertMissing: false }); const a = missing(); await off.planInserts(a);
+  same(a.toInsert.length, 0); same(a.missing.tasks.length, 2);
+  const on = mkp({ insertMissing: true }); const b = missing(); await on.planInserts(b);
+  assert.deepStrictEqual(b.toInsert.map((i) => i.rec.id), ['ok']); assert.deepStrictEqual(b.missing.tasks.map((r) => r.id), ['no']);
+  const bad = mkp({ insertMissing: true, insertFile: 'Notes/Scratch' }); const c = missing(); await bad.planInserts(c);
+  same(c.toInsert.length, 0); same(c.missing.tasks.length, 2); assert.ok(/not a metadata file/.test(c.insertNote));
+  const gone = mkp({ insertMissing: true, insertFile: 'Tasks/Master Priority List 1', metadataFiles: 'Tasks/Master Priority List 1' }); const d = missing(); await gone.planInserts(d);
+  same(d.toInsert.length, 0);
+});
+
+t('insert apply: edits by line number first, inserts last on fresh text; preview writes nothing', async () => {
+  const file = { path: MPL, extension: 'md' };
+  let data = DOC;
+  const p = mkPlugin({ insertMissing: true });
+  p.app = { vault: { getAbstractFileByPath: () => file, cachedRead: async () => data, process: async (_f, fn) => { data = fn(data); } } };
+  const plan = { toApply: [], toUpdate: [], missing: { tasks: [nu({ id: 'ins1' })], milestones: [] } };
+  await p.planInserts(plan);
+  same(plan.toInsert.length, 1);
+  const before = DOC.split('\n').indexOf('- [ ] C [due:: 2026-12-16] #Q4 #M13 #W51 #Mid #G2 🆔 c');
+  plan.toUpdate.push({ file, lineNo: before, before: DOC.split('\n')[before], after: '- [ ] C renamed 🆔 c' });
+  const res = await p.applyPlan(plan);
+  same(res.updated, 1); same(res.inserted, 1); same(res.insertSkipped, 0);
+  assert.ok(data.includes('- [ ] C renamed 🆔 c') && data.includes('🆔 ins1'));
+  // the file changed under us between scan and write: the heading is gone → skipped, not forced
+  data = DOC.replace('## Nu — Dec 3 – Dec 30, 2026 (#M13)', '## Nu renamed');
+  const res2 = await p.applyPlan({ toApply: [], toUpdate: [], toInsert: plan.toInsert, insertFile: file });
+  same(res2.inserted, 0); same(res2.insertSkipped, 1); assert.ok(!data.includes('🆔 ins1'));
 });
 
 setImmediate(() => console.log(`${passed} passed${process.exitCode ? ', FAILURES above' : ', 0 failed'}`));

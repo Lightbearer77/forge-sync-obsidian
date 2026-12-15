@@ -26,9 +26,16 @@ const { Plugin, PluginSettingTab, Setting, Notice, Modal, requestUrl } = require
        cancelled line `[-] … ❌ date` with its date and month/week
        tags removed; if Forge un-retires it, the line reopens.
        Checked (done) lines are history and are never rewritten.
-     · Lines are never moved, deleted or inserted. Forge tasks that
-       have no line in the metadata files are listed in the report
-       with paste-ready lines instead.
+     · Lines are never moved or deleted. Forge tasks that have no line
+       in the metadata files are listed in the report with paste-ready
+       lines. v0.4 (opt-in, default OFF): "Insert missing lines" adds
+       those task lines itself, at the end of the matching goal block
+       under the matching Greek-month heading, in the file named by
+       "Insert into file". If the month heading, the goal heading or a
+       due date is missing, or the id already appears in the file, the
+       line is NOT inserted and stays on the paste list. Preview mode
+       shows exactly where each line would go. Milestones are never
+       inserted.
      · A vault id appearing on more than one line, or a line with
        more than one 🆔, is ambiguous. Those lines are skipped and
        reported — never guessed at.
@@ -47,6 +54,8 @@ const DEFAULT_SETTINGS = {
   syncMetadata: true,
   syncNames: true,
   metadataFiles: 'Tasks/Master Priority List, Tasks/Master Milestones',
+  insertMissing: false,
+  insertFile: 'Tasks/Master Priority List',
   settingsVersion: SETTINGS_VERSION,
 };
 
@@ -236,6 +245,80 @@ function formatTaskLine(rec) {
 function formatMilestoneLine(rec) {
   const seg = msSegment(rec);
   return `- [ ] ${rec.name}${seg ? ' ' + seg : ''} 🆔 ${rec.id}`;
+}
+
+/* ── Insert missing task lines (v0.4, opt-in) ── */
+
+// "## Nu — Dec 3 – Dec 30, 2026 (#M13)" — exactly one month tag at the end of an H2.
+// A combined heading such as "## Alpha – Beta 2027 (#M01 – #M02)" deliberately does not match.
+const MONTH_HEADING = /^##\s+.*\(#M(\d{2})\)\s*$/;
+const escapeRe = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Where would a line for `rec` go? Pure. Returns { index, where } or { reason }.
+// Rule: under the H2 whose tag is the task's Greek month, in the H3 for its goal,
+// after the last non-blank line of that goal block (right after the heading if empty).
+function locateInsertion(lines, rec) {
+  if (!rec.dueDate) return { reason: 'no due date (backlog placement is a manual call)' };
+  const mn = monthNum(rec.month) || monthNum(greekMonthTagOf(rec.dueDate));
+  if (!mn) return { reason: 'no month' };
+  if (!/^G[1-4]$/.test(rec.goal || '')) return { reason: 'no goal' };
+  const tag = '#M' + String(mn).padStart(2, '0');
+
+  const months = [];
+  lines.forEach((l, i) => {
+    const m = MONTH_HEADING.exec(l);
+    if (m && parseInt(m[1], 10) === mn) months.push(i);
+  });
+  if (months.length === 0) return { reason: `no month heading for ${tag}` };
+  if (months.length > 1) return { reason: `more than one month heading for ${tag}` };
+  const mStart = months[0];
+  let mEnd = lines.length;
+  for (let i = mStart + 1; i < lines.length; i++) {
+    if (/^#{1,2}\s/.test(lines[i])) { mEnd = i; break; }
+  }
+
+  const goalRe = new RegExp('^###\\s+' + rec.goal + '\\b');
+  const goals = [];
+  for (let i = mStart + 1; i < mEnd; i++) if (goalRe.test(lines[i])) goals.push(i);
+  if (goals.length === 0) return { reason: `no ${rec.goal} heading under ${tag}` };
+  if (goals.length > 1) return { reason: `more than one ${rec.goal} heading under ${tag}` };
+  const gStart = goals[0];
+  let gEnd = mEnd;
+  for (let i = gStart + 1; i < mEnd; i++) {
+    if (/^#{1,3}\s/.test(lines[i])) { gEnd = i; break; }
+  }
+
+  let index = gStart + 1;
+  for (let i = gEnd - 1; i > gStart; i--) {
+    if (lines[i].trim() !== '') { index = i + 1; break; }
+  }
+  const monthLabel = lines[mStart].replace(/^##\s+/, '').replace(/\s*\(#M\d{2}\)\s*$/, '');
+  return { index, where: `${monthLabel} › ${rec.goal}` };
+}
+
+// Insert one formatted task line per record. Pure: returns the new text plus what
+// went in and what was skipped (with the reason). An id that already appears anywhere
+// in the text is never inserted again, so running twice is harmless.
+function insertLines(data, recs) {
+  const lines = data.split('\n');
+  const inserted = [];
+  const skipped = [];
+  for (const rec of recs) {
+    const present = new RegExp('🆔\\s*' + escapeRe(String(rec.id)) + '(?![A-Za-z0-9_\\-])');
+    if (lines.some((l) => present.test(l))) {
+      skipped.push({ rec, reason: 'id already appears in the file' });
+      continue;
+    }
+    const loc = locateInsertion(lines, rec);
+    if (loc.reason) {
+      skipped.push({ rec, reason: loc.reason });
+      continue;
+    }
+    const line = formatTaskLine(rec);
+    lines.splice(loc.index, 0, line);
+    inserted.push({ rec, line, where: loc.where });
+  }
+  return { data: lines.join('\n'), inserted, skipped };
 }
 
 /* ── Plugin ── */
@@ -489,6 +572,38 @@ class ForgeSyncPlugin extends Plugin {
     return plan;
   }
 
+  /* ── Insert missing lines (opt-in) ── */
+
+  findInsertFile() {
+    const raw = String(this.settings.insertFile || '').trim().replace(/\.md$/i, '');
+    if (!raw) return null;
+    const f = this.app.vault.getAbstractFileByPath(raw + '.md');
+    // Only a metadata file: "missing" is judged against those, so a line put anywhere
+    // else would be reported missing again on every pull.
+    return f && f.extension === 'md' && this.isMetadataFile(f.path) ? f : null;
+  }
+
+  // Split plan.missing.tasks into lines we can place (plan.toInsert) and the rest
+  // (stay in plan.missing.tasks, shown as paste-ready lines). Uses the same
+  // insertLines() the write uses, so Preview shows exactly what will happen.
+  async planInserts(plan) {
+    plan.toInsert = [];
+    plan.insertFile = null;
+    plan.insertNote = '';
+    if (!this.settings.insertMissing || !plan.missing.tasks.length) return;
+    const file = this.findInsertFile();
+    if (!file) {
+      plan.insertNote = `Insert is on, but “${this.settings.insertFile}” is not a metadata file in the vault, so nothing was placed.`;
+      return;
+    }
+    const data = await this.app.vault.cachedRead(file);
+    const { inserted } = insertLines(data, plan.missing.tasks);
+    plan.insertFile = file;
+    plan.toInsert = inserted;
+    const placed = new Set(inserted.map((i) => i.rec.id));
+    plan.missing.tasks = plan.missing.tasks.filter((r) => !placed.has(r.id));
+  }
+
   /* ── Write ── */
 
   async applyPlan(plan) {
@@ -498,7 +613,7 @@ class ForgeSyncPlugin extends Plugin {
       byFile.get(item.file.path).items.push(item);
     }
 
-    const result = { completed: 0, updated: 0, stale: 0 };
+    const result = { completed: 0, updated: 0, stale: 0, inserted: 0, insertSkipped: 0 };
 
     for (const { file, items } of byFile.values()) {
       await this.app.vault.process(file, (data) => {
@@ -517,6 +632,16 @@ class ForgeSyncPlugin extends Plugin {
       });
     }
 
+    // Inserts go last: they shift line numbers, and every edit above is by line number.
+    if (plan.toInsert && plan.toInsert.length && plan.insertFile) {
+      await this.app.vault.process(plan.insertFile, (data) => {
+        const r = insertLines(data, plan.toInsert.map((i) => i.rec));
+        result.inserted += r.inserted.length;
+        result.insertSkipped += r.skipped.length;
+        return r.data;
+      });
+    }
+
     return result;
   }
 
@@ -529,8 +654,9 @@ class ForgeSyncPlugin extends Plugin {
       const index = this.indexForge(json);
       const hits = await this.scanVault();
       const plan = this.buildPlan(hits, index);
+      await this.planInserts(plan);
 
-      let result = { completed: 0, updated: 0, stale: 0 };
+      let result = { completed: 0, updated: 0, stale: 0, inserted: 0, insertSkipped: 0 };
       if (!this.settings.dryRun) {
         result = await this.applyPlan(plan);
       }
@@ -540,6 +666,7 @@ class ForgeSyncPlugin extends Plugin {
         plan,
         result,
         dryRun: this.settings.dryRun,
+        insertMissing: this.settings.insertMissing,
         scanned: hits.length,
         lastUpdated: json.lastUpdated,
         updatedBy: json.updatedBy,
@@ -563,6 +690,8 @@ module.exports._internals = { syncRequest,
   rewriteLine,
   formatTaskLine,
   formatMilestoneLine,
+  locateInsertion,
+  insertLines,
   greekMonthOf,
   greekMonthTagOf,
   isoWeekTagOf,
@@ -581,7 +710,7 @@ class ForgeReportModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    const { plan, result, dryRun, scanned, lastUpdated, updatedBy } = this.data;
+    const { plan, result, dryRun, insertMissing, scanned, lastUpdated, updatedBy } = this.data;
 
     contentEl.createEl('h2', { text: dryRun ? 'Forge Sync — preview' : 'Forge Sync — applied' });
 
@@ -595,12 +724,20 @@ class ForgeReportModal extends Modal {
     const banner = contentEl.createEl('p');
     banner.style.fontWeight = '600';
     if (dryRun) {
+      const ins = (plan.toInsert || []).length ? `, ${plan.toInsert.length} would be inserted` : '';
       banner.setText(
-        `Preview only — nothing was written. ${plan.toApply.length} line(s) would be checked off, ${plan.toUpdate.length} would be updated. Turn off Preview mode in settings to apply.`
+        `Preview only — nothing was written. ${plan.toApply.length} line(s) would be checked off, ${plan.toUpdate.length} would be updated${ins}. Turn off Preview mode in settings to apply.`
       );
     } else {
       const stale = result.stale ? ` ${result.stale} line(s) changed since the scan and were skipped — run again.` : '';
-      banner.setText(`${result.completed} line(s) checked off, ${result.updated} updated.${stale}`);
+      const ins = result.inserted ? `, ${result.inserted} inserted` : '';
+      const insSkip = result.insertSkipped ? ` ${result.insertSkipped} insert(s) skipped because the file changed since the scan — run again.` : '';
+      banner.setText(`${result.completed} line(s) checked off, ${result.updated} updated${ins}.${stale}${insSkip}`);
+    }
+    if (plan.insertNote) {
+      const note = contentEl.createEl('p');
+      note.style.fontSize = '0.85em';
+      note.setText(plan.insertNote);
     }
 
     const MAX = 60;
@@ -631,6 +768,12 @@ class ForgeReportModal extends Modal {
     );
 
     section(
+      dryRun ? 'Would insert into Master Priority List' : 'Inserted into Master Priority List',
+      plan.toInsert || [],
+      (it) => `${it.rec.id} — ${String(it.rec.name).slice(0, 60)} → ${it.where}`
+    );
+
+    section(
       'Skipped — same ID on multiple lines',
       plan.duplicates,
       (it) => `${label(it)} · line ${it.lineNo + 1}`
@@ -658,8 +801,20 @@ class ForgeReportModal extends Modal {
 
     section('No matching Forge record', plan.unmatched, label);
 
-    this.missingBlock('Master Priority List', plan.missing.tasks, formatTaskLine);
-    this.missingBlock('Master Milestones', plan.missing.milestones, formatMilestoneLine);
+    this.missingBlock(
+      'Master Priority List',
+      plan.missing.tasks,
+      formatTaskLine,
+      insertMissing
+        ? 'These could not be placed automatically (no due date, or no matching month/goal heading). Paste them under the right heading.'
+        : 'Paste these under the right goal heading. Turn on “Insert missing lines” in settings to have the plugin place them.'
+    );
+    this.missingBlock(
+      'Master Milestones',
+      plan.missing.milestones,
+      formatMilestoneLine,
+      'Paste these under the right heading. The plugin only inserts tasks, never milestones.'
+    );
 
     const footer = contentEl.createEl('p');
     footer.style.opacity = '0.7';
@@ -667,14 +822,14 @@ class ForgeReportModal extends Modal {
     footer.setText(`${plan.alreadyInSync} line(s) already in sync.`);
   }
 
-  missingBlock(fileName, recs, fmt) {
+  missingBlock(fileName, recs, fmt, note) {
     if (!recs.length) return;
     const { contentEl } = this;
     contentEl.createEl('h3', { text: `In Forge, not in ${fileName} (${recs.length})` });
     const p = contentEl.createEl('p');
     p.style.fontSize = '0.85em';
     p.style.opacity = '0.7';
-    p.setText('Paste these under the right goal heading. The plugin never inserts or moves lines.');
+    p.setText(note);
 
     const text = recs.map(fmt).join('\n');
     const ta = contentEl.createEl('textarea');
@@ -754,6 +909,16 @@ class ForgeSyncSettingTab extends PluginSettingTab {
       'Sync task names',
       'Also rewrite the task name from Forge. Turn off if you keep your own wording or notes in the name part of a line.',
       'syncNames'
+    );
+    toggle(
+      'Insert missing lines',
+      'Add Forge tasks that have no line yet to the file below, at the end of the matching goal block under the matching Greek-month heading. Respects Preview mode. Anything it cannot place stays on the paste list.',
+      'insertMissing'
+    );
+    text(
+      'Insert into file',
+      'Vault path (no .md) of the task list to insert into. Must be one of the metadata files.',
+      'insertFile'
     );
     text(
       'Metadata files',
