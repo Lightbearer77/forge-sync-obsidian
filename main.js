@@ -41,7 +41,23 @@ const { Plugin, PluginSettingTab, Setting, Notice, Modal, requestUrl } = require
        reported — never guessed at.
      · Vault-ahead-of-Forge lines (done here, open there) are
        reported read-only. Fix those in Forge; this plugin will
-       not un-check anything.
+       not un-check anything. The one exception is v0.5 below.
+     · v0.5 (opt-in, default OFF): "Fix warnings" resolves three
+       warning types where Forge is authoritative and the fix is
+       mechanical. Everything else stays a report.
+         1. Open here, done in Forge, but an inline [completion::]
+            blocks the date → the inline field is removed and the
+            line is checked off with Forge's ✅ date.
+         2. Checked [x] here, RETIRED in Forge, line in a metadata
+            file → cancelled [-] with ❌ <retirement date>; ✅ and
+            inline [completion::] removed; date/month/week tags
+            dropped like any retired line.
+         3. Deleted in Forge, still open here → cancelled [-] with
+            ❌ <deletion date>. The line is kept.
+       Never touched: duplicate ids, multi-🆔 lines, no-matching-
+       record lines, and done-here/open-in-Forge for any task that is
+       not retired. A line whose id appears more than once is never
+       fixed. Preview shows every fix first, on the same code path.
    ───────────────────────────────────────────────────────────── */
 
 const SETTINGS_VERSION = 2;
@@ -56,6 +72,7 @@ const DEFAULT_SETTINGS = {
   metadataFiles: 'Tasks/Master Priority List, Tasks/Master Milestones',
   insertMissing: false,
   insertFile: 'Tasks/Master Priority List',
+  fixWarnings: false,
   settingsVersion: SETTINGS_VERSION,
 };
 
@@ -98,10 +115,15 @@ const MS_MANAGED = /\s*(?:`due::[^`]*`|\(@\d{4}-\d{2}-\d{2}\)|#MS\d+\b|#MSW\d+\b
 
 const PLACEHOLDER = '\u0001';
 
-const todayISO = () => {
-  const d = new Date();
+const localISO = (d) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const todayISO = () => localISO(new Date());
+// Forge timestamps are ms since epoch. Returns local YYYY-MM-DD, or null when unusable.
+const isoOfMs = (ms) => {
+  const n = Number(ms);
+  return Number.isFinite(n) && n > 0 ? localISO(new Date(n)) : null;
 };
 
 /* ── Greek calendar: thirteen 28-day months, Planning Day (Dec 31) = Nu ── */
@@ -247,6 +269,42 @@ function formatMilestoneLine(rec) {
   return `- [ ] ${rec.name}${seg ? ' ' + seg : ''} 🆔 ${rec.id}`;
 }
 
+/* ── Fix warnings (v0.5, opt-in) — pure line fixes ── */
+
+const INLINE_COMPLETION_ALL = /\s*\[completion::\s*[^\]]*\]/g;
+const DONE_MARKER_ALL = /\s*✅\s*\d{4}-\d{2}-\d{2}/g;
+
+// Body of a task line with any inline [completion:: …] and ✅ date removed.
+const withoutCompletion = (body) =>
+  body.replace(INLINE_COMPLETION_ALL, '').replace(DONE_MARKER_ALL, '').replace(/\s+$/, '');
+
+// Open line, done in Forge, blocked by an inline [completion::] → check it off with
+// Forge's date. The inline field (and any stale ✅) is removed so the date cannot be overridden.
+function completeLine(line, date) {
+  const m = TASK_LINE.exec(line);
+  if (!m || !ISO_DATE.test(date || '')) return null;
+  return `${m[1]}x${m[3]}${withoutCompletion(m[4])} ✅ ${date}`;
+}
+
+// Any task line → cancelled `[-]` ending in ❌ date. ✅ and inline [completion::] are removed;
+// an existing ❌ date is kept as it is. The line itself is never deleted.
+function cancelLine(line, date) {
+  const m = TASK_LINE.exec(line);
+  if (!m || !ISO_DATE.test(date || '')) return null;
+  let body = withoutCompletion(m[4]);
+  if (!CANCEL_DATE.test(body)) body += ` ❌ ${date}`;
+  return `${m[1]}-${m[3]}${body}`;
+}
+
+// Checked line whose Forge record is retired: cancel it, then (metadata files only)
+// run the normal retired rewrite so date/month/week tags drop like any retired line.
+function retireLine(line, rec, date, opts = {}) {
+  const cancelled = cancelLine(line, date);
+  if (cancelled === null) return null;
+  if (!opts.tidy) return cancelled;
+  return rewriteLine(cancelled, rec, 'task', { syncNames: opts.syncNames }).after;
+}
+
 /* ── Insert missing task lines (v0.4, opt-in) ── */
 
 // "## Nu — Dec 3 – Dec 30, 2026 (#M13)" — exactly one month tag at the end of an H2.
@@ -385,6 +443,7 @@ class ForgeSyncPlugin extends Plugin {
     const byId = new Map();
     const kindById = new Map();
     const tombstones = new Set(); // ids deleted in Forge
+    const tombstoneAt = new Map(); // id → latest tombstone updatedAt (ms)
     const sources = [
       ['task', json.tasks],
       ['milestone', json.milestones],
@@ -395,7 +454,10 @@ class ForgeSyncPlugin extends Plugin {
       for (const rec of collection) {
         if (!rec || !rec.id) continue;
         if (rec.deleted) {
-          tombstones.add(String(rec.id));
+          const id = String(rec.id);
+          tombstones.add(id);
+          const at = Number(rec.updatedAt) || 0;
+          if (at > (tombstoneAt.get(id) || 0)) tombstoneAt.set(id, at);
           continue;
         }
         byId.set(String(rec.id), rec);
@@ -403,8 +465,11 @@ class ForgeSyncPlugin extends Plugin {
       }
     }
     // A live record always wins over a tombstone with the same id.
-    for (const id of byId.keys()) tombstones.delete(id);
-    return { byId, kindById, tombstones };
+    for (const id of byId.keys()) {
+      tombstones.delete(id);
+      tombstoneAt.delete(id);
+    }
+    return { byId, kindById, tombstones, tombstoneAt };
   }
 
   /* ── Vault scan ── */
@@ -459,6 +524,8 @@ class ForgeSyncPlugin extends Plugin {
   buildPlan(hits, index, now = new Date()) {
     const { byId: forgeById, kindById } = index;
     const tombstones = index.tombstones || new Set();
+    const tombstoneAt = index.tombstoneAt || new Map();
+    const fix = !!this.settings.fixWarnings;
     const counts = new Map();
     const metaCounts = new Map(); // duplicates that matter for metadata: within the metadata files only
     for (const h of hits) {
@@ -469,6 +536,7 @@ class ForgeSyncPlugin extends Plugin {
     const plan = {
       toApply: [], // completion check-offs
       toUpdate: [], // metadata rewrites
+      toFix: [], // v0.5 warning fixes (only when "Fix warnings" is on)
       duplicates: [],
       ambiguous: [],
       conflicts: [],
@@ -485,8 +553,19 @@ class ForgeSyncPlugin extends Plugin {
       if (!rec) {
         if (tombstones.has(h.id)) {
           // Deleted in Forge. A cancelled/done line is consistent; an open one needs a look.
-          if (h.state === 'open') plan.deletedOpen.push(h);
-          else plan.alreadyInSync++;
+          if (h.state !== 'open') {
+            plan.alreadyInSync++;
+          } else {
+            // Fix: cancel the line (kept, never deleted). Skipped when the id is not unique
+            // on this scan or the line carries two 🆔 — those stay a report.
+            const date = isoOfMs(tombstoneAt.get(h.id)) || localISO(now);
+            const after = fix && counts.get(h.id) === 1 && h.idCount === 1 ? cancelLine(h.line, date) : null;
+            if (after && after !== h.line) {
+              plan.toFix.push({ ...h, fix: 'deleted', before: h.line, after, note: `deleted in Forge → cancelled [-] ❌ ${date}` });
+            } else {
+              plan.deletedOpen.push(h);
+            }
+          }
         } else {
           plan.unmatched.push(h);
         }
@@ -496,8 +575,28 @@ class ForgeSyncPlugin extends Plugin {
       const forgeDone = !!rec.completed;
 
       if (h.state === 'done') {
-        if (forgeDone) plan.alreadyInSync++;
-        else plan.vaultAhead.push(h);
+        if (forgeDone) {
+          plan.alreadyInSync++;
+        } else if (
+          // Fix: Forge says retired (not done, not missed). Only for a unique line in a metadata
+          // file — checked lines elsewhere (daily notes, logs) are history and stay a report.
+          fix &&
+          kindById.get(h.id) === 'task' &&
+          rec.status === 'retired' &&
+          counts.get(h.id) === 1 &&
+          h.idCount === 1 &&
+          this.isMetadataFile(h.file.path)
+        ) {
+          const date = ISO_DATE.test(rec.flagDate || '') ? rec.flagDate : localISO(now);
+          const after = retireLine(h.line, rec, date, { tidy: this.settings.syncMetadata, syncNames: this.settings.syncNames });
+          if (after && after !== h.line) {
+            plan.toFix.push({ ...h, fix: 'retired', before: h.line, after, note: `retired in Forge → checked [x] becomes cancelled [-] ❌ ${date}` });
+          } else {
+            plan.vaultAhead.push(h);
+          }
+        } else {
+          plan.vaultAhead.push(h);
+        }
         continue;
       }
 
@@ -513,7 +612,13 @@ class ForgeSyncPlugin extends Plugin {
           continue;
         }
         if (INLINE_COMPLETION.test(h.text)) {
-          plan.conflicts.push(h);
+          const cdate = ISO_DATE.test(rec.completedAt || '') ? rec.completedAt : localISO(now);
+          const after = fix && h.idCount === 1 ? completeLine(h.line, cdate) : null;
+          if (after) {
+            plan.toFix.push({ ...h, fix: 'completion', before: h.line, after, note: `inline [completion::] removed → ✅ ${cdate}` });
+          } else {
+            plan.conflicts.push(h);
+          }
           continue;
         }
         const date = ISO_DATE.test(rec.completedAt || '') ? rec.completedAt : todayISO();
@@ -608,12 +713,12 @@ class ForgeSyncPlugin extends Plugin {
 
   async applyPlan(plan) {
     const byFile = new Map();
-    for (const item of [...plan.toApply, ...plan.toUpdate]) {
+    for (const item of [...plan.toApply, ...plan.toUpdate, ...(plan.toFix || [])]) {
       if (!byFile.has(item.file.path)) byFile.set(item.file.path, { file: item.file, items: [] });
       byFile.get(item.file.path).items.push(item);
     }
 
-    const result = { completed: 0, updated: 0, stale: 0, inserted: 0, insertSkipped: 0 };
+    const result = { completed: 0, updated: 0, fixed: 0, stale: 0, inserted: 0, insertSkipped: 0 };
 
     for (const { file, items } of byFile.values()) {
       await this.app.vault.process(file, (data) => {
@@ -625,7 +730,8 @@ class ForgeSyncPlugin extends Plugin {
             continue;
           }
           lines[it.lineNo] = it.after;
-          if (it.date) result.completed++;
+          if (it.fix) result.fixed++;
+          else if (it.date) result.completed++;
           else result.updated++;
         }
         return lines.join('\n');
@@ -656,7 +762,7 @@ class ForgeSyncPlugin extends Plugin {
       const plan = this.buildPlan(hits, index);
       await this.planInserts(plan);
 
-      let result = { completed: 0, updated: 0, stale: 0, inserted: 0, insertSkipped: 0 };
+      let result = { completed: 0, updated: 0, fixed: 0, stale: 0, inserted: 0, insertSkipped: 0 };
       if (!this.settings.dryRun) {
         result = await this.applyPlan(plan);
       }
@@ -667,6 +773,7 @@ class ForgeSyncPlugin extends Plugin {
         result,
         dryRun: this.settings.dryRun,
         insertMissing: this.settings.insertMissing,
+        fixWarnings: this.settings.fixWarnings,
         scanned: hits.length,
         lastUpdated: json.lastUpdated,
         updatedBy: json.updatedBy,
@@ -692,6 +799,10 @@ module.exports._internals = { syncRequest,
   formatMilestoneLine,
   locateInsertion,
   insertLines,
+  completeLine,
+  cancelLine,
+  retireLine,
+  isoOfMs,
   greekMonthOf,
   greekMonthTagOf,
   isoWeekTagOf,
@@ -725,14 +836,16 @@ class ForgeReportModal extends Modal {
     banner.style.fontWeight = '600';
     if (dryRun) {
       const ins = (plan.toInsert || []).length ? `, ${plan.toInsert.length} would be inserted` : '';
+      const fx = (plan.toFix || []).length ? `, ${plan.toFix.length} warning(s) would be fixed` : '';
       banner.setText(
-        `Preview only — nothing was written. ${plan.toApply.length} line(s) would be checked off, ${plan.toUpdate.length} would be updated${ins}. Turn off Preview mode in settings to apply.`
+        `Preview only — nothing was written. ${plan.toApply.length} line(s) would be checked off, ${plan.toUpdate.length} would be updated${ins}${fx}. Turn off Preview mode in settings to apply.`
       );
     } else {
       const stale = result.stale ? ` ${result.stale} line(s) changed since the scan and were skipped — run again.` : '';
       const ins = result.inserted ? `, ${result.inserted} inserted` : '';
       const insSkip = result.insertSkipped ? ` ${result.insertSkipped} insert(s) skipped because the file changed since the scan — run again.` : '';
-      banner.setText(`${result.completed} line(s) checked off, ${result.updated} updated${ins}.${stale}${insSkip}`);
+      const fx = result.fixed ? `, ${result.fixed} warning(s) fixed` : '';
+      banner.setText(`${result.completed} line(s) checked off, ${result.updated} updated${ins}${fx}.${stale}${insSkip}`);
     }
     if (plan.insertNote) {
       const note = contentEl.createEl('p');
@@ -765,6 +878,12 @@ class ForgeReportModal extends Modal {
       dryRun ? 'Would update from Forge' : 'Updated from Forge',
       plan.toUpdate,
       (it) => `${it.id} · ${it.changes.join(' · ')}`
+    );
+
+    section(
+      dryRun ? 'Would fix' : 'Fixed',
+      plan.toFix || [],
+      (it) => `${label(it)} · ${it.note}`
     );
 
     section(
@@ -914,6 +1033,11 @@ class ForgeSyncSettingTab extends PluginSettingTab {
       'Insert missing lines',
       'Add Forge tasks that have no line yet to the file below, at the end of the matching goal block under the matching Greek-month heading. Respects Preview mode. Anything it cannot place stays on the paste list.',
       'insertMissing'
+    );
+    toggle(
+      'Fix warnings',
+      'Resolve three warning types automatically: an inline [completion::] blocking a Forge completion (field removed, ✅ date applied); a checked line that Forge has retired in a metadata file (becomes [-] with ❌ date); an open line deleted in Forge (becomes [-] with ❌ date). Duplicates, multi-🆔 lines, unmatched ids and other done-here/open-in-Forge lines are never touched. Respects Preview mode.',
+      'fixWarnings'
     );
     text(
       'Insert into file',

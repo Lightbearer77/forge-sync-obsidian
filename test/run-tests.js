@@ -453,4 +453,139 @@ t('insert apply: edits by line number first, inserts last on fresh text; preview
   same(res2.inserted, 0); same(res2.insertSkipped, 1); assert.ok(!data.includes('🆔 ins1'));
 });
 
+/* ── v0.5 Fix warnings ── */
+const { completeLine, cancelLine, retireLine, isoOfMs } = P._internals;
+const NOW = new Date(2026, 11, 15);
+const BUY = '- [x] Buy groceries [due:: 2026-12-11] #Q4 #M13 #W50 #Mid #G4 🆔 g1 [completion:: 2026-12-13]';
+const BUY_DONE = '- [-] Buy groceries #Mid #G4 🆔 g1 ❌ 2026-12-13';
+const idxT = (tasks, deleted = {}) => {
+  const ix = idx(tasks, [], Object.keys(deleted));
+  ix.tombstoneAt = new Map(Object.entries(deleted));
+  return ix;
+};
+
+t('isoOfMs: local date from ms; unusable → null', () => {
+  same(isoOfMs(new Date(2026, 11, 14, 12).getTime()), '2026-12-14');
+  same(isoOfMs(0), null); same(isoOfMs('x'), null); same(isoOfMs(undefined), null);
+});
+
+t('completeLine: removes inline completion and stale ✅, applies Forge date', () => {
+  same(completeLine('- [ ] A #Mid 🆔 a [completion:: 2026-01-01]', '2026-12-10'), '- [x] A #Mid 🆔 a ✅ 2026-12-10');
+  same(completeLine('- [ ] A 🆔 a ✅ 2026-01-02 [completion:: 2026-01-01]', '2026-12-10'), '- [x] A 🆔 a ✅ 2026-12-10');
+  same(completeLine('- [ ] A 🆔 a', 'nope'), null); same(completeLine('not a task', '2026-12-10'), null);
+});
+
+t('cancelLine: [-], ✅ and inline completion gone, ❌ appended once, line kept', () => {
+  same(cancelLine('- [ ] Gone #Low 🆔 d', '2026-12-14'), '- [-] Gone #Low 🆔 d ❌ 2026-12-14');
+  same(cancelLine('- [-] Gone 🆔 d ❌ 2026-11-01', '2026-12-14'), '- [-] Gone 🆔 d ❌ 2026-11-01');
+  same(cancelLine('- [x] Done 🆔 d ✅ 2026-08-01 [completion:: 2026-08-01]', '2026-12-14'), '- [-] Done 🆔 d ❌ 2026-12-14');
+  same(cancelLine('- [ ] Gone 🆔 d', ''), null);
+});
+
+t('retireLine: Buy-groceries line becomes the same line a retired open task gets; tidy off keeps tags', () => {
+  const rec = task({ id: 'g1', name: 'Buy groceries', status: 'retired', priority: 'Mid', goal: 'G4', flagDate: '2026-12-13' });
+  same(retireLine(BUY, rec, '2026-12-13', { tidy: true, syncNames: true }), BUY_DONE);
+  same(retireLine(BUY, rec, '2026-12-13', { tidy: false }), '- [-] Buy groceries [due:: 2026-12-11] #Q4 #M13 #W50 #Mid #G4 🆔 g1 ❌ 2026-12-13');
+  // the result is stable under the normal metadata rewrite
+  same(rewriteLine(BUY_DONE, rec, 'task').changes.length, 0);
+});
+
+t('fix off (default): the three warnings stay reports and nothing is queued', () => {
+  const p = mkPlugin();
+  const rec = task({ id: 'c', name: 'C', completed: true, completedAt: '2026-12-10' });
+  const ret = task({ id: 'g1', name: 'Buy groceries', status: 'retired', priority: 'Mid', goal: 'G4', flagDate: '2026-12-13' });
+  const hits = [hit(MPL, 1, '- [ ] C 🆔 c [completion:: 2026-12-01]'), hit(MPL, 2, BUY), hit(MPL, 3, '- [ ] Gone #Low #G3 🆔 d3')];
+  const plan = p.buildPlan(hits, idxT([rec, ret], { d3: 1 }), NOW);
+  same(plan.toFix.length, 0); same(plan.conflicts.length, 1); same(plan.vaultAhead.length, 1); same(plan.deletedOpen.length, 1);
+});
+
+t('fix on: all three are queued with the right lines, and a second pass is clean', () => {
+  const p = mkPlugin({ fixWarnings: true });
+  const rec = task({ id: 'c', name: 'C', completed: true, completedAt: '2026-12-10' });
+  const ret = task({ id: 'g1', name: 'Buy groceries', status: 'retired', priority: 'Mid', goal: 'G4', flagDate: '2026-12-13' });
+  const del = new Date(2026, 11, 14, 12).getTime();
+  const hits = [hit(MPL, 1, '- [ ] C 🆔 c [completion:: 2026-12-01]'), hit(MPL, 2, BUY), hit(MPL, 3, '- [ ] Gone #Low #G3 🆔 d3')];
+  const plan = p.buildPlan(hits, idxT([rec, ret], { d3: del }), NOW);
+  same(plan.toFix.length, 3); same(plan.conflicts.length + plan.vaultAhead.length + plan.deletedOpen.length, 0);
+  const byId = Object.fromEntries(plan.toFix.map((f) => [f.id, f]));
+  same(byId.c.after, '- [x] C 🆔 c ✅ 2026-12-10'); same(byId.c.fix, 'completion');
+  same(byId.g1.after, BUY_DONE); same(byId.g1.fix, 'retired');
+  same(byId.d3.after, '- [-] Gone #Low #G3 🆔 d3 ❌ 2026-12-14'); same(byId.d3.fix, 'deleted');
+  // feed the fixed lines back: nothing left to do, nothing left to warn about
+  const again = p.buildPlan([hit(MPL, 1, byId.c.after), hit(MPL, 2, byId.g1.after), hit(MPL, 3, byId.d3.after)], idxT([rec, ret], { d3: del }), NOW);
+  same(again.toFix.length + again.toApply.length + again.toUpdate.length, 0);
+  same(again.conflicts.length + again.vaultAhead.length + again.deletedOpen.length + again.unmatched.length, 0); same(again.alreadyInSync, 3);
+});
+
+t('fix on: deletion date falls back to today when the tombstone has no timestamp', () => {
+  const p = mkPlugin({ fixWarnings: true });
+  const plan = p.buildPlan([hit(MPL, 1, '- [ ] Gone 🆔 d3')], idxT([], { d3: 0 }), NOW);
+  same(plan.toFix[0].after, '- [-] Gone 🆔 d3 ❌ 2026-12-15');
+});
+
+t('fix on: guards — duplicates, two 🆔, non-metadata files and non-retired vault-ahead are never fixed', () => {
+  const p = mkPlugin({ fixWarnings: true });
+  const ret = task({ id: 'g1', name: 'Buy groceries', status: 'retired', flagDate: '2026-12-13' });
+  const live = task({ id: 'v', name: 'V', dueDate: '2026-12-20', month: 'M13', week: 'W51' });
+  const done = task({ id: 'c', name: 'C', completed: true, completedAt: '2026-12-10' });
+  // same retired id twice → both stay vault-ahead
+  let plan = p.buildPlan([hit(MPL, 1, BUY), hit('Tasks/Other.md', 2, BUY)], idxT([ret]), NOW);
+  same(plan.toFix.length, 0); same(plan.vaultAhead.length, 2);
+  // retired but the checked line is in a daily note (history) → report only
+  plan = p.buildPlan([hit('2026/Q4/12. Nu/day.md', 1, BUY)], idxT([ret]), NOW);
+  same(plan.toFix.length, 0); same(plan.vaultAhead.length, 1);
+  // vault done, Forge merely open → the original read-only warning, untouched
+  plan = p.buildPlan([hit(MPL, 1, '- [x] V [due:: 2026-12-20] #Q4 #M13 #W51 #Mid #G1 🆔 v ✅ 2026-12-14')], idxT([live]), NOW);
+  same(plan.toFix.length, 0); same(plan.vaultAhead.length, 1);
+  // deleted id on two lines → stays flagged
+  plan = p.buildPlan([hit(MPL, 1, '- [ ] Gone 🆔 d3'), hit('2026/n.md', 2, '- [ ] Gone 🆔 d3')], idxT([], { d3: 5 }), NOW);
+  same(plan.toFix.length, 0); same(plan.deletedOpen.length, 2);
+  // two 🆔 on one line → stays flagged / ambiguous
+  plan = p.buildPlan([hit(MPL, 1, '- [ ] Gone 🆔 d3 *(was 🆔 q)*')], idxT([], { d3: 5 }), NOW);
+  same(plan.toFix.length, 0); same(plan.deletedOpen.length, 1);
+  plan = p.buildPlan([hit(MPL, 1, '- [ ] C 🆔 c *(see 🆔 q)* [completion:: 2026-12-01]')], idxT([done]), NOW);
+  same(plan.toFix.length, 0); same(plan.conflicts.length, 1);
+  // an id Forge has never heard of stays unmatched
+  plan = p.buildPlan([hit(MPL, 1, '- [ ] ??? 🆔 zz')], idxT([]), NOW);
+  same(plan.toFix.length, 0); same(plan.unmatched.length, 1);
+});
+
+t('fix on: duplicate open copy blocks the completion fix (still a duplicate, as before)', () => {
+  const p = mkPlugin({ fixWarnings: true });
+  const done = task({ id: 'c', name: 'C', completed: true, completedAt: '2026-12-10' });
+  const plan = p.buildPlan([hit(MPL, 1, '- [ ] C 🆔 c [completion:: 2026-12-01]'), hit('2026/n.md', 2, '- [ ] C 🆔 c')], idxT([done]), NOW);
+  same(plan.toFix.length, 0); same(plan.duplicates.length, 2);
+});
+
+t('indexForge: tombstoneAt keeps the latest deletion time; a live record clears it', () => {
+  const p = mkPlugin();
+  const ix = p.indexForge({ tasks: [
+    { id: 'a', deleted: true, updatedAt: 100 }, { id: 'a', deleted: true, updatedAt: 300 }, { id: 'a', deleted: true, updatedAt: 200 },
+    { id: 'b', name: 'B' }, { id: 'b', deleted: true, updatedAt: 999 },
+  ] });
+  same(ix.tombstoneAt.get('a'), 300); assert.ok(!ix.tombstoneAt.has('b') && !ix.tombstones.has('b'));
+});
+
+t('fix apply: toFix is written, counted as fixed (not completed/updated); a changed line is skipped', async () => {
+  const file = { path: MPL, extension: 'md' };
+  let data = ['# x', BUY, '- [ ] Gone 🆔 d3'].join('\n');
+  const p = mkPlugin({ fixWarnings: true });
+  p.app = { vault: { process: async (_f, fn) => { data = fn(data); } } };
+  const plan = { toApply: [], toUpdate: [], toFix: [
+    { file, lineNo: 1, before: BUY, after: BUY_DONE, fix: 'retired' },
+    { file, lineNo: 2, before: '- [ ] Gone 🆔 d3', after: '- [-] Gone 🆔 d3 ❌ 2026-12-14', fix: 'deleted' },
+  ] };
+  const r = await p.applyPlan(plan);
+  same(r.fixed, 2); same(r.completed, 0); same(r.updated, 0); same(r.stale, 0);
+  same(data, ['# x', BUY_DONE, '- [-] Gone 🆔 d3 ❌ 2026-12-14'].join('\n'));
+  // run the same plan again on the changed text → stale, not overwritten
+  const r2 = await p.applyPlan(plan);
+  same(r2.fixed, 0); same(r2.stale, 2);
+  // a plan from before v0.5 (no toFix key) still applies
+  const r3 = await p.applyPlan({ toApply: [], toUpdate: [] });
+  same(r3.fixed, 0);
+});
+
+t('defaults: fixWarnings is off', () => { same(P._internals.DEFAULT_SETTINGS.fixWarnings, false); });
+
 setImmediate(() => console.log(`${passed} passed${process.exitCode ? ', FAILURES above' : ', 0 failed'}`));
